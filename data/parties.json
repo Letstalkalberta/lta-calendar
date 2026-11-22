@@ -18,11 +18,12 @@
       "leader": "Naheed Nenshi", "website": "https://www.albertandp.ca",
       "events_page": "https://www.albertandp.ca/events",
       "docs": [
-        { "title": "Constitution of the Alberta New Democratic Party (as amended May 2025)", "url": "https://billtonita.albertandp.ca/constitution-pdf", "date": "2025-05" },
+        { "title": "Constitution of the Alberta New Democratic Party (as amended May 2025)", "url": "https://albertandp.ca/documents/1/constitution.pdf", "date": "2025-05" },
         { "title": "Alberta NDP Leadership Rules (adopted by Provincial Council January 27, 2024)", "url": "https://albertandp.ca/leadership-rules-pdf", "date": "2024-01-27" },
+        { "title": "Anti-Harassment Policy", "url": "https://albertandp.ca/documents/4/anti-harassment_policy.pdf" },
         { "title": "Party page with constitution download", "url": "https://www.albertandp.ca/party" }
       ],
-      "docs_note": "The May 2025 constitution is served from a constituency page on the party's own website."
+      "docs_note": "Links checked November 22, 2026."
     },
     {
       "id": "tory", "name": "Progressive Tory Party of Alberta", "short": "Tory", "level": "provincial",
