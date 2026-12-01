@@ -461,7 +461,16 @@ class Store:
         self.pend_ids = {e["id"] for e in self.pending_doc["pending"]} | set(self.pending_doc.get("rejected_ids", []))
         self.changes = []; self.added = self.updated = self.queued = 0
 
-    def merge_structured(self, events):
+    def merge_structured(self, events, src_id=None):
+        if src_id and events:
+            # A future meeting the source no longer lists was cancelled or replaced: take it off.
+            # Only within the dates the source just returned, so a short listing can't wipe later ones.
+            seen = {e["id"] for e in events}
+            last = max(str(e.get("start", ""))[:10] for e in events)
+            for old in list(self.by_id.values()):
+                d = str(old.get("start", ""))[:10]
+                if old.get("origin") == "watcher:" + src_id and old["id"] not in seen and TODAY.isoformat() <= d <= last:
+                    del self.by_id[old["id"]]; self.changes.append({"kind": "removed", "id": old["id"]})
         for ev in events:
             old = self.by_id.get(ev["id"])
             if old is None:
@@ -553,7 +562,7 @@ def run(only=None, stale_hours=None, lock=None):
     with (lock or contextlib.nullcontext()):
         store = Store(); state = jload(STATE, {})
         for src, r, items in results:
-            if r["kind"] == "structured": store.merge_structured(r["events"])
+            if r["kind"] == "structured": store.merge_structured(r["events"], src["id"])
             elif items: store.accept_ai(src, items)
             state[src["id"]] = {"hash": r.get("hash", state.get(src["id"], {}).get("hash")), "checked": now.isoformat(timespec="minutes"), "by": "server"}
         store.save(); jsave(STATE, state)
