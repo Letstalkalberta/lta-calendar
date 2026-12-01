@@ -390,6 +390,67 @@ def check_source(src, last_hash=None):
     if last_hash == h: return {"kind": "unchanged", "hash": h}
     return {"kind": "ai", "hash": h, "text": text, "url": url}
 
+# ---------------------------------------------------------------- duplicate detection
+# The AI reader can word the same event differently on each read ("Notice of AGM: Taber-Warner",
+# "Taber-Warner UCP Constituency AGM"), and councils rename meetings. Two events are the same when
+# they start at the same minute (same day for all-day events), aren't from different parties, and
+# their titles match once generic words are dropped. eSCRIBE meetings are matched by meeting Id.
+_GENERIC = set("""a an and the of for to at in on by with notice meeting meetings annual general special agm
+constituency association riding party parties membership members member alberta ab provincial federal
+ucp united conservative conservatives ndp new democratic democrats progressive tory tories pc liberal liberals
+green greens wildrose loyalty coalition republican independence advantage pro life solidarity communist
+morning afternoon evening session online virtual in-person hybrid regular sitting-day""".split())
+_MEETING_ID = re.compile(r"Meeting\.aspx\?Id=([0-9a-fA-F-]{8,})")
+
+def _title_words(ev):
+    return {w for w in re.split(r"[^a-z0-9]+", str(ev.get("title", "")).lower()) if w and w not in _GENERIC}
+
+def _when(ev):
+    s = str(ev.get("start", ""))
+    return s[:10] if ev.get("all_day") or len(s) <= 10 else s[:16]
+
+def _meeting_id(ev):
+    m = _MEETING_ID.search(json.dumps([ev.get("links"), ev.get("source", {}).get("url")]))
+    return m.group(1).lower() if m else None
+
+def same_event(a, b):
+    if str(a.get("start", ""))[:10] != str(b.get("start", ""))[:10]: return False
+    ma, mb = _meeting_id(a), _meeting_id(b)
+    if ma and mb: return ma == mb
+    if a.get("party") and b.get("party") and a["party"] != b["party"]: return False
+    wa, wb = _when(a), _when(b)
+    if len(wa) == len(wb) and wa != wb: return False
+    ta, tb = _title_words(a), _title_words(b)
+    if not ta or not tb: return bool(a.get("party")) and a.get("party") == b.get("party")
+    if ta <= tb or tb <= ta: return True
+    return len(ta & tb) / len(ta | tb) >= 0.6
+
+def _keep_rank(ev):
+    """Lower wins: hand-entered or seed, then official readers, then reviewed AI, then automatic AI;
+    among equals the most recently checked (a renamed council meeting keeps its new name)."""
+    o = ev.get("origin") or ""
+    tier = 0 if not o or o.startswith("manual") else 1 if o.startswith("watcher:") else 2 if ev.get("review", {}).get("approved_by") else 3
+    checked = str(ev.get("source", {}).get("checked", ""))
+    return (tier, "".join(chr(255 - ord(c)) for c in checked), ev.get("id", ""))
+
+def dedupe(events, against=()):
+    """Return (kept, dropped). Items matching anything in `against` are dropped too."""
+    kept, dropped = [], []
+    for ev in sorted(events, key=_keep_rank):
+        if any(same_event(ev, k) for k in kept) or any(same_event(ev, k) for k in against): dropped.append(ev)
+        else: kept.append(ev)
+    return kept, dropped
+
+def dedupe_files():
+    """Clean duplicates out of events.json and pending.json. Returns how many were removed."""
+    ev = jload(DATA / "events.json", {"events": []}); pd = jload(DATA / "pending.json", {"pending": [], "rejected_ids": []})
+    kept, d1 = dedupe(ev["events"]); pkept, d2 = dedupe(pd["pending"], against=kept)
+    if d1:
+        ev["events"] = sorted(kept, key=lambda e: str(e["start"])); jsave(DATA / "events.json", ev)
+    if d2:
+        pd["pending"] = pkept; jsave(DATA / "pending.json", pd)
+    return len(d1) + len(d2)
+
 class Store:
     """events.json + pending.json + change log, with the merge rules in one place."""
     def __init__(self):
@@ -420,7 +481,7 @@ class Store:
             before = self.queued; self.queue(items); return self.queued - before
         n = 0
         for ev in items:
-            if ev["id"] in self.by_id: continue
+            if ev["id"] in self.by_id or any(same_event(ev, x) for x in self.by_id.values()): continue
             ev["verified"] = True
             ev.setdefault("review", {})["auto"] = "Read automatically from the official source; not reviewed by a person."
             self.by_id[ev["id"]] = ev; self.changes.append({"kind": "new", "id": ev["id"]}); self.added += 1; n += 1
@@ -429,6 +490,7 @@ class Store:
     def queue(self, items):
         for ev in items:
             if ev["id"] in self.by_id or ev["id"] in self.pend_ids: continue
+            if any(same_event(ev, x) for x in list(self.by_id.values()) + self.pending_doc["pending"]): continue
             self.pending_doc["pending"].append(ev); self.pend_ids.add(ev["id"]); self.queued += 1
 
     def save(self):
@@ -437,7 +499,9 @@ class Store:
             if not e.get("origin", "").startswith("watcher:"): return True
             try: return dt.date.fromisoformat(str(e.get("end") or e["start"])[:10]) >= cutoff
             except ValueError: return True
-        self.events_doc["events"] = sorted([e for e in self.by_id.values() if keep(e)], key=lambda e: str(e["start"]))
+        kept, _ = dedupe([e for e in self.by_id.values() if keep(e)])
+        self.events_doc["events"] = sorted(kept, key=lambda e: str(e["start"]))
+        self.pending_doc["pending"], _ = dedupe(self.pending_doc["pending"], against=kept)
         self.events_doc["generated"] = dt.datetime.now(AB).isoformat(timespec="seconds")
         jsave(DATA / "events.json", self.events_doc)
         jsave(DATA / "pending.json", self.pending_doc)

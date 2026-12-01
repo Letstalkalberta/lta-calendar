@@ -313,7 +313,7 @@ def handle(hd, method, path, body):
                 if body.get("priority"): edits["priority"] = body["priority"]
                 if edits:
                     apply_edits(item, edits); watch.jsave(DATA / "pending.json", pdoc)
-                review.approve(eid, who, str(body.get("note", ""))[:300])
+                review.approve(eid, who, str(body.get("note", ""))[:300]); watch.dedupe_files()
             elif action == "reject": review.reject(eid)
             else: raise ValueError("Unknown action.")
         audit(who, action, eid, item.get("title", "")); hd.out(200, {"ok": True}); return True
