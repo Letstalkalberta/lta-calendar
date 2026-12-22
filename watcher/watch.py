@@ -80,6 +80,34 @@ TYPE_PRIORITY = {"election": "civic", "by-election": "civic", "referendum": "civ
                  "council": "public", "town-hall": "public", "board": "public",
                  "committee": "info", "other": "info"}
 
+# Constituency association meetings (AGMs and other CA meetings) from a party's own website are checked
+# automatically and published as civic participation (Chris's decision, Dec 22, 2026). The AI reader's usual
+# proof still has to pass first: the date and the meeting's name must be copied word for word from the page.
+CA_RE = re.compile(r"\b(agm|a\.g\.m\.|annual general meeting|special general meeting|general meeting of (the )?members|constituency association|"
+                   r"constituency board|riding association|electoral district association|board of directors meeting|\bca\b (meeting|agm|board)|"
+                   r"\b[a-z]+ (ucp|ndp|tory|liberal|green|wildrose|republican) (constituency|riding|ca)\b)", re.I)
+AGM_RE = re.compile(r"\b(agm|a\.g\.m\.|annual general meeting)\b", re.I)
+CA_AUTO_NOTE = ("Constituency association meeting read from the party's own website. Its date and name were found word for word "
+                "on the page. Published automatically, not reviewed by a person.")
+
+def is_ca_meeting(ev, src):
+    """A CA meeting or AGM found on a party's own site (not a newspaper), with the AI's quotes already proven."""
+    if not src or src.get("kind") == "ai_news" or (src.get("level") != "party" and not src.get("party")): return False
+    if (ev.get("source") or {}).get("kind") == "secondary": return False
+    rv = ev.get("review") or {}
+    if rv.get("confidence") == "low": return False
+    if not rv.get("evidence_quote") or not rv.get("name_quote"): return False
+    text = " ".join([ev.get("title") or "", rv.get("name_quote") or ""])
+    return ev.get("type") == "agm" or bool(CA_RE.search(text))
+
+def mark_ca_meeting(ev):
+    """Publish-ready form of an automatically checked CA meeting."""
+    if ev.get("type") != "agm" and AGM_RE.search(" ".join([ev.get("title") or "", (ev.get("review") or {}).get("name_quote") or ""])):
+        ev["type"] = "agm"
+    ev["priority"] = "civic"; ev["verified"] = True
+    ev.setdefault("review", {})["auto"] = CA_AUTO_NOTE
+    return ev
+
 def default_priority(ev, src=None):
     if src and src.get("priority") in PRIORITIES: return src["priority"]
     return TYPE_PRIORITY.get(ev.get("type", "other"), "info")
@@ -486,9 +514,14 @@ class Store:
 
     def accept_ai(self, src, items):
         """AI finds: publish if the source is an official listing, otherwise queue for review."""
-        if not src.get("trusted"):
-            before = self.queued; self.queue(items); return self.queued - before
         n = 0
+        if not src.get("trusted"):
+            ca = [ev for ev in items if is_ca_meeting(ev, src)]
+            before = self.queued; self.queue([ev for ev in items if ev not in ca]); n = self.queued - before
+            for ev in ca:
+                if ev["id"] in self.by_id or any(same_event(ev, x) for x in self.by_id.values()): continue
+                mark_ca_meeting(ev); self.by_id[ev["id"]] = ev; self.changes.append({"kind": "new", "id": ev["id"]}); self.added += 1; n += 1
+            return n
         for ev in items:
             if ev["id"] in self.by_id or any(same_event(ev, x) for x in self.by_id.values()): continue
             ev["verified"] = True

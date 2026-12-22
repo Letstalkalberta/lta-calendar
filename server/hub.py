@@ -12,6 +12,8 @@ PCs (nodes)
 Reviewers (named people)
   POST /api/hub/login      {email, password}           -> {token, name, role}
   POST /api/hub/logout · GET /api/hub/me · POST /api/hub/password {old, new}
+  POST /api/hub/forgot     {email}                     -> emails a 6-digit code, or (no email set up) asks an admin
+  POST /api/hub/reset      {email, code, new}          -> sets a new password with that code
   GET  /api/hub/review                                  -> waiting items
   POST /api/hub/review     {id, action: approve|reject, edits: {...}}
   POST /api/hub/events     {...}                        add an event by hand (source link required)
@@ -24,7 +26,8 @@ last 15 minutes), chosen by a stable hash of the source id. When a PC goes offli
 to the others automatically. If no PC is online, the server's own cron (watch.py --stale-hours)
 picks up anything not checked for a day.
 """
-import datetime as dt, hashlib, hmac, json, os, pathlib, re, secrets, sqlite3, sys, zlib
+import datetime as dt, hashlib, hmac, json, os, pathlib, re, secrets, smtplib, sqlite3, sys, zlib
+from email.message import EmailMessage
 
 AB = dt.timezone(dt.timedelta(hours=-6))
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -56,7 +59,24 @@ def setup(db_func, lock):
             last_ok TEXT, last_error TEXT, fails INT DEFAULT 0);
         CREATE TABLE IF NOT EXISTS ai_usage(day TEXT PRIMARY KEY, calls INT);
         CREATE TABLE IF NOT EXISTS audit(at TEXT, who TEXT, action TEXT, target TEXT, detail TEXT);
+        CREATE TABLE IF NOT EXISTS pw_resets(user_id TEXT PRIMARY KEY, code_hash TEXT, expires TEXT, tries INT DEFAULT 0, created TEXT);
         """)
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(users)")}
+        if "reset_requested" not in cols: c.execute("ALTER TABLE users ADD COLUMN reset_requested TEXT")
+
+# ------------------------------------------------------------------ email (same settings as the ride board)
+def mail_on(): return bool(os.environ.get("SMTP_HOST"))
+def send_mail(to, subject, body):
+    if not mail_on() or "@" not in (to or ""): return False
+    try:
+        m = EmailMessage(); m["From"] = os.environ.get("MAIL_FROM", "letstalkalberta@gmail.com"); m["To"] = to; m["Subject"] = subject; m.set_content(body)
+        with smtplib.SMTP(os.environ["SMTP_HOST"], int(os.environ.get("SMTP_PORT", "587")), timeout=20) as s:
+            if os.environ.get("SMTP_STARTTLS", "1") != "0": s.starttls()   # keep on for real mail servers
+            if os.environ.get("SMTP_USER"): s.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASS", ""))
+            s.send_message(m)
+        return True
+    except Exception as ex:
+        print("mail failed:", ex); return False
 
 # ------------------------------------------------------------------ passwords, codes, audit
 def hash_pw(pw, salt=None):
@@ -125,6 +145,28 @@ def publish_pending_from_trusted():
     store.pending_doc["pending"] = [e for e in store.pending_doc["pending"] if e not in move and e.get("origin", "").split(":", 1)[-1] not in trusted]
     store.save()
     print(f"Published {len(move)} item(s) from official listings")
+
+def publish_pending_ca_meetings():
+    """CA meetings and AGMs that were already waiting for review from a party's own site get published
+    (the same check new finds get; see watch.is_ca_meeting). Also makes sure published ones are civic."""
+    srcs = {x["id"]: x for x in sources()}
+    store = watch.Store()
+    move = [e for e in store.pending_doc["pending"] if watch.is_ca_meeting(e, srcs.get(e.get("origin", "").split(":", 1)[-1]))]
+    fixed = 0
+    for e in store.by_id.values():
+        if e.get("priority") != "civic" and watch.is_ca_meeting(e, srcs.get(e.get("origin", "").split(":", 1)[-1])):
+            e["priority"] = "civic"; fixed += 1
+    if not move and not fixed: return 0
+    for e in move:
+        watch.mark_ca_meeting(e)
+        if e["id"] not in store.by_id and not any(watch.same_event(e, x) for x in store.by_id.values()):
+            store.by_id[e["id"]] = e; store.changes.append({"kind": "new", "id": e["id"]})
+    ids = {e["id"] for e in move}
+    store.pending_doc["pending"] = [e for e in store.pending_doc["pending"] if e["id"] not in ids]
+    store.save()
+    if move: audit("hub", "published CA meetings", "", ", ".join(e.get("title", "") for e in move)[:500])
+    print(f"Published {len(move)} waiting CA meeting(s); set {fixed} published one(s) to civic")
+    return len(move)
 
 # ------------------------------------------------------------------ sources and work sharing
 def sources():
@@ -281,9 +323,49 @@ def handle(hd, method, path, body):
         if not u or not check_pw(str(body.get("password", "")), u["pw"]):
             hd.out(401, {"error": "Email or password is wrong."}); return True
         tok = secrets.token_urlsafe(32)
-        with _db() as c: c.execute("INSERT INTO sessions VALUES(?,?,?,?)", (h(tok), u["id"], now().isoformat(), (now() + dt.timedelta(days=30)).isoformat()))
+        with _db() as c:
+            c.execute("INSERT INTO sessions VALUES(?,?,?,?)", (h(tok), u["id"], now().isoformat(), (now() + dt.timedelta(days=30)).isoformat()))
+            c.execute("UPDATE users SET reset_requested=NULL WHERE id=?", (u["id"],))   # remembered it: no reset needed
         audit(u["name"], "signed in", email)
         hd.out(200, {"token": tok, "name": u["name"], "role": u["role"], "must_change": bool(u["must_change"])}); return True
+
+    if p == "forgot" and method == "POST":
+        email = str(body.get("email", "")).lower().strip()[:120]
+        if "@" not in email: raise ValueError("Please enter the email you sign in with.")
+        with _db() as c: u = c.execute("SELECT * FROM users WHERE email=? AND active=1", (email,)).fetchone()
+        sent = False
+        if u:
+            with _lock, _db() as c:
+                r = c.execute("SELECT created FROM pw_resets WHERE user_id=?", (u["id"],)).fetchone()
+                recent = r and r["created"] > (now() - dt.timedelta(minutes=2)).isoformat()
+                if not recent:
+                    code = f"{secrets.randbelow(1_000_000):06d}"
+                    c.execute("INSERT OR REPLACE INTO pw_resets VALUES(?,?,?,0,?)", (u["id"], h(code), (now() + dt.timedelta(minutes=30)).isoformat(), now().isoformat()))
+                    sent = send_mail(email, "Your LTA Watcher password reset code",
+                        f"Hi {u['name']},\n\nYour LTA Watcher reset code is {code}. It works for 30 minutes.\n\n"
+                        "Enter it in LTA Watcher under Sign in > Forgot password. If you didn't ask for this, you can ignore this email.\n\nLet's Talk Alberta")
+                    if not sent: c.execute("UPDATE users SET reset_requested=? WHERE id=?", (now().isoformat(timespec="minutes"), u["id"]))
+            audit(u["name"], "asked for password reset", email, "code emailed" if sent else "sent to admins")
+        # Same answer whether or not the email has an account, so this can't be used to find reviewers.
+        if mail_on():
+            hd.out(200, {"mode": "email", "message": "If that email belongs to a reviewer, we've emailed a 6-digit code. It works for 30 minutes. If it doesn't arrive in a few minutes, ask an LTA admin: your request is on their list too."}); return True
+        hd.out(200, {"mode": "admin", "message": "Email isn't set up on the LTA hub yet, so your request went to an LTA admin. They'll give you a temporary password."}); return True
+    if p == "reset" and method == "POST":
+        email = str(body.get("email", "")).lower().strip(); code = re.sub(r"\D", "", str(body.get("code", ""))); new = str(body.get("new", ""))
+        if len(new) < 10: raise ValueError("Use at least 10 characters for the new password.")
+        bad = "That code is wrong or has expired. Ask for a new one."
+        good = False
+        with _lock, _db() as c:   # no exception inside: a wrong try must be saved, not rolled back
+            u = c.execute("SELECT * FROM users WHERE email=? AND active=1", (email,)).fetchone()
+            r = u and c.execute("SELECT * FROM pw_resets WHERE user_id=?", (u["id"],)).fetchone()
+            if r and r["expires"] >= now().isoformat() and r["tries"] < 5:
+                if hmac.compare_digest(h(code), r["code_hash"]):
+                    c.execute("UPDATE users SET pw=?, must_change=0, reset_requested=NULL WHERE id=?", (hash_pw(new), u["id"]))
+                    c.execute("DELETE FROM pw_resets WHERE user_id=?", (u["id"],)); c.execute("DELETE FROM sessions WHERE user_id=?", (u["id"],))
+                    good = True
+                else: c.execute("UPDATE pw_resets SET tries=tries+1 WHERE user_id=?", (u["id"],))
+        if not good: raise ValueError(bad)
+        audit(u["name"], "reset password with emailed code", email); hd.out(200, {"ok": True}); return True
 
     u = user_from(hd)
     if not u: hd.out(401, {"error": "Please sign in."}); return True
@@ -358,7 +440,7 @@ def handle(hd, method, path, body):
             code = new_enroll_code(hours); audit(who, "made PC setup code", "", f"valid {hours} h")
             hd.out(200, {"code": code, "hours": hours}); return True
         if a == "users" and method == "GET":
-            with _db() as c: rows = [dict(r) for r in c.execute("SELECT id,name,email,role,active,must_change,created FROM users ORDER BY name")]
+            with _db() as c: rows = [dict(r) for r in c.execute("SELECT id,name,email,role,active,must_change,created,reset_requested FROM users ORDER BY (reset_requested IS NULL), name")]
             hd.out(200, {"users": rows}); return True
         if a == "users" and method == "POST":
             act = body.get("action", "add")
@@ -371,13 +453,15 @@ def handle(hd, method, path, body):
                 audit(who, f"added {role}", email, name); hd.out(200, {"temp_password": pw}); return True
             uid = str(body.get("id", ""))
             if uid == u["id"]: raise ValueError("You can't change your own account here.")
+            pw = None
             with _db() as c:
                 if act == "deactivate": c.execute("UPDATE users SET active=0 WHERE id=?", (uid,)); c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
                 elif act == "activate": c.execute("UPDATE users SET active=1 WHERE id=?", (uid,))
                 elif act == "reset":
-                    pw = secrets.token_urlsafe(9); c.execute("UPDATE users SET pw=?, must_change=1 WHERE id=?", (hash_pw(pw), uid)); c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-                    audit(who, "reset password", uid); hd.out(200, {"temp_password": pw}); return True
+                    pw = secrets.token_urlsafe(9); c.execute("UPDATE users SET pw=?, must_change=1, reset_requested=NULL WHERE id=?", (hash_pw(pw), uid)); c.execute("DELETE FROM sessions WHERE user_id=?", (uid,)); c.execute("DELETE FROM pw_resets WHERE user_id=?", (uid,))
                 else: raise ValueError("Unknown action.")
+            if pw:  # logged after the change is saved (logging inside the open transaction locked the database)
+                audit(who, "reset password", uid); hd.out(200, {"temp_password": pw}); return True
             audit(who, act, uid); hd.out(200, {"ok": True}); return True
         if a == "pcs" and method == "POST":
             with _db() as c: c.execute("UPDATE nodes SET enabled=? WHERE id=?", (1 if body.get("action") == "enable" else 0, str(body.get("id", ""))))
