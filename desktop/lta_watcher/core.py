@@ -190,6 +190,10 @@ class Local:
         if p == "/local/login":
             r = self.hub.call("POST", "/api/hub/login", {"email": b.get("email"), "password": b.get("password")}, auth=None)
             s.set(session=r); return {"ok": True, "name": r["name"], "must_change": r.get("must_change")}
+        if p == "/local/forgot":  # no sign-in needed
+            return self.hub.call("POST", "/api/hub/forgot", {"email": b.get("email")}, auth=None)
+        if p == "/local/reset":
+            return self.hub.call("POST", "/api/hub/reset", {"email": b.get("email"), "code": b.get("code"), "new": b.get("new")}, auth=None)
         if p == "/local/logout":
             try: self.hub.call("POST", "/api/hub/logout", {}, auth="user")
             except HubError: pass

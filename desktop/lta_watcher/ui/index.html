@@ -83,12 +83,24 @@ async function render(){
 function needSignIn(m,why){
   m.innerHTML=`<div class="card center"><h2>Sign in</h2><p class="muted">${esc(why||"Reviewers sign in to approve events, add events and see the status of every LTA PC. This PC keeps watching websites whether or not anyone is signed in.")}</p>
   <div id="si-msg"></div><label>Email<input id="si-email" type="email" autocomplete="username"></label><br><label>Password<input id="si-pw" type="password" autocomplete="current-password"></label><br>
-  <button class="primary" id="si-go">Sign in</button></div>`;
+  <button class="primary" id="si-go">Sign in</button> <a href="#" id="si-forgot" style="margin-left:12px">Forgot password?</a></div>`;
+  $("#si-forgot").onclick=e=>{ e.preventDefault(); renderForgot(m,$("#si-email").value); };
   const go=async()=>{ try{ const r=await L("/local/login",{email:$("#si-email").value,password:$("#si-pw").value}); if(r.must_change){ tab="settings"; } render(); }catch(e){ msg($("#si-msg"),e.message); } };
   $("#si-go").onclick=go; $("#si-pw").onkeydown=e=>{ if(e.key==="Enter") go(); };
 }
 
 /* ---------- first-run setup ---------- */
+function renderForgot(m,email){
+  m.innerHTML=`<div class="card center"><h2>Forgot password</h2><p class="muted">Enter the email you sign in with.</p><div id="fp-msg"></div>
+  <label>Email<input id="fp-email" type="email" autocomplete="username" value="${esc(email||"")}"></label><br>
+  <button class="primary" id="fp-go">Send me a reset code</button> <a href="#" id="fp-back" style="margin-left:12px">Back to sign in</a>
+  <div id="fp-step2" style="display:none"><br><label>6-digit code from the email<input id="fp-code" inputmode="numeric" maxlength="6" autocomplete="one-time-code"></label><br>
+  <label>New password (10+ characters)<input id="fp-new" type="password" autocomplete="new-password"></label><br><button class="primary" id="fp-set">Set new password</button></div></div>`;
+  $("#fp-back").onclick=e=>{ e.preventDefault(); needSignIn(m); };
+  $("#fp-go").onclick=async()=>{ try{ const r=await L("/local/forgot",{email:$("#fp-email").value}); msg($("#fp-msg"),r.message,true); if(r.mode==="email") $("#fp-step2").style.display=""; }catch(e){ msg($("#fp-msg"),e.message); } };
+  $("#fp-set").onclick=async()=>{ try{ await L("/local/reset",{email:$("#fp-email").value,code:$("#fp-code").value,new:$("#fp-new").value}); needSignIn(m,"Password changed. Sign in with your new password."); }catch(e){ msg($("#fp-msg"),e.message); } };
+}
+
 function renderSetup(m){
   m.innerHTML=`<div class="card center"><h2>Connect this PC to LTA</h2>
   <p>This PC will check political party sites, council calendars and news in the background and send what it finds to the LTA calendar.</p>
@@ -208,9 +220,14 @@ function renderSettings(m){
   <div class="card"><h3>This PC</h3><p class="muted">${esc(S.pc_name||"")} · ID ${esc(S.node_id)} · hub ${esc(S.hub_url)}</p>
     <label class="check"><input type="checkbox" id="as" ${S.autostart?"checked":""}> Start LTA Watcher in the background when I sign in to Windows</label><br>
     <div class="row"><button id="lg">Open log file</button><button id="fg">Disconnect this PC</button><button id="qt">Quit LTA Watcher</button></div></div>
+  ${u&&u.role==="admin"?`<div class="card"><h3>People</h3><p class="muted">Reviewers who asked for a password reset are listed first. Reset gives them a temporary password to pass on; they choose their own when they sign in.</p><div id="pp-msg"></div><div id="pp-list" class="muted">Loading...</div></div>`:""}
   <div class="card"><h3>Updates</h3><p class="muted">Version ${esc(S.version)}. Updates come from LTA's GitHub releases.</p><div id="up-msg"></div><div class="row"><button id="up">Check for updates</button></div></div>`;
   if(u){ $("#so").onclick=async()=>{ await L("/local/logout"); render(); };
     $("#pw-go").onclick=async()=>{ try{ await hub("POST","/api/hub/password",{old:$("#pw-old").value,new:$("#pw-new").value}); await L("/local/logout"); msg($("#pw-msg"),"Password changed. Please sign in again with the new password.",true); setTimeout(()=>{ tab="review"; needSignIn($("#main"),"Password changed. Sign in with your new password."); },1500); }catch(e){ msg($("#pw-msg"),e.message); } };
+    if(u.role==="admin") hub("GET","/api/hub/admin/users").then(r=>{ const el=$("#pp-list"); if(!el) return;
+      el.innerHTML=`<table><tr><th>Name</th><th>Email</th><th>Role</th><th></th></tr>`+r.users.map(x=>`<tr><td>${esc(x.name)}${x.reset_requested?` <span class="err" style="display:inline;padding:2px 6px">asked for a reset ${esc(x.reset_requested.slice(0,16).replace("T"," "))}</span>`:""}${x.active?"":" (off)"}</td><td>${esc(x.email)}</td><td>${esc(x.role)}</td><td>${x.name===u.name?"":`<button data-reset="${esc(x.id)}" data-name="${esc(x.name)}">Reset password</button>`}</td></tr>`).join("")+`</table>`;
+      el.querySelectorAll("[data-reset]").forEach(b=>b.onclick=async()=>{ if(!confirm("Give "+b.dataset.name+" a temporary password? Their current password stops working.")) return;
+        try{ const x=await hub("POST","/api/hub/admin/users",{action:"reset",id:b.dataset.reset}); msg($("#pp-msg"),"Temporary password for "+b.dataset.name+": "+x.temp_password+"  (pass it on privately; they'll choose their own when they sign in)",true); }catch(e){ msg($("#pp-msg"),e.message); } }); }).catch(e=>{ const el=$("#pp-list"); if(el) el.textContent=e.message; });
   } else $("#si").onclick=()=>needSignIn(m);
   $("#as").onchange=e=>L("/local/autostart",{on:e.target.checked});
   $("#lg").onclick=()=>L("/local/open",{url:"log"});

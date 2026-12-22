@@ -25,7 +25,11 @@ A small Windows app for LTA PCs. It sits in the system tray, checks political we
 | Add an event | LTA town halls, or anything confirmed by hand. A source link is required |
 | Activity | What this PC checked recently, which LTA PCs are online, AI usage today, recent actions |
 | Sources | Every website being watched, which PC it's assigned to, last result. Admins can add or turn off sites |
-| Settings | Sign in/out, change password, start with Windows, check for updates, disconnect, quit |
+| Settings | Sign in/out, change password, start with Windows, check for updates, disconnect, quit. Admins also see **People**: reset a reviewer's password (reset requests are listed first) |
+
+**Forgot password** (1.0.4): on the sign-in screen. If the hub has email settings (SMTP_*), it emails a 6-digit code that works for 30 minutes (5 tries, one email per 2 minutes); otherwise the request goes to admins under Settings > People.
+
+**Constituency association meetings** (1.0.4 / hub, Dec 22, 2026): AGMs and other CA meetings that the AI reader finds on a party's own website (any party) publish automatically as civic participation, once the usual word-for-word date and name checks pass. Low-confidence finds and anything from newspapers still go to Review. Items of this kind already waiting in Review were published when the hub restarted.
 
 Closing the window keeps it running in the tray. Right-click the tray icon to check now, pause or quit. When new items are waiting for review, signed-in reviewers get a Windows notification.
 

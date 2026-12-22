@@ -404,6 +404,8 @@ if __name__ == "__main__":
     hub.setup(db, LOCK)
     hub.bootstrap_admin()
     hub.merge_seed_sources()
+    try: hub.publish_pending_ca_meetings()   # CA meetings already waiting in review (Dec 2026 change)
+    except Exception as ex: print("CA meeting check failed:", ex)
     import watch; print(f"Removed {watch.dedupe_files()} duplicate events")
     threading.Thread(target=housekeeping, daemon=True).start()
     if os.environ.get("RUN_SCHEDULER", "1") == "1": threading.Thread(target=scheduler, daemon=True).start()
